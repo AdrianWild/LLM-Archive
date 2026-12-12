@@ -1,6 +1,10 @@
-# LLM archive
+# Calypse
 
-A terminal menu for choosing Hugging Face text models and keeping a local copy of each one you select. The catalog on the Hub is larger than a disk, so nothing is downloaded until you select rows and confirm.
+![Calypse](calypse.jpg)
+
+Calypse is a terminal menu for choosing Hugging Face models and keeping a local copy of each one you select. The catalog on the Hub is larger than a disk, so nothing is downloaded until you select rows and confirm.
+
+It opens on public models labeled `text-generation`. Press `f` to turn other Hub task categories on or off.
 
 The script talks only to `https://huggingface.co`.
 
@@ -21,7 +25,7 @@ The first launch asks where to save models. It lists the home archive folder, ea
 
 Saved models are compared with the commit now on the Hub. A different commit is marked `update`. The script does not redownload it until you press `u` and confirm.
 
-The first launch only starts a clock for newly published models. The next launch lists text models created since that clock. Press `w` to open the list. Press `b` from that list to mark it seen and return to the downloads list.
+The first launch only starts a clock for newly published models. The next launch lists models in the selected categories created since that clock. Press `w` to open the list. Press `b` from that list to mark it seen and return to the downloads list.
 
 ## Menu
 
@@ -39,6 +43,7 @@ The list shows 15 rows. A row you select is marked `x`. Size is looked up when t
 | `w` | Models published since the last review |
 | `b` | Back to the downloads list. From the new-model list, this also marks that list seen |
 | `o` | Open the sort menu |
+| `f` | Choose which Hub task categories the downloads list and the new-model scan include |
 | `v` | Choose the save folder |
 | `q` | Quit |
 
@@ -50,7 +55,26 @@ Press Enter at the sort menu to keep the list you are already viewing.
 
 ### 1. Downloads
 
-Public models tagged `text-generation` on the Hub, most downloaded first. This is the list the script opens on. The page label does not show a final page count, because the Hub catalog keeps going.
+The most-downloaded public models in the categories that are on. The script opens with `text-generation` on. Press `f` to change that. The marks are saved in `~/llm-archive/config.json` and reused next time. At least one category has to stay on.
+
+`f` lists the 10 labels with the most models on the Hub, not every task label. Each model has one label. Turning on several asks the Hub once per label and merges the rows by download count. `Qwen/Qwen4-35B-A3B`, the 16-bit original, is `image-text-to-text`, which is number 5.
+
+| # | Label | What it means |
+|---|---|---|
+| 1 | `text-generation` | Text in, text out |
+| 2 | `text-classification` | Label a piece of text |
+| 3 | `text-to-image` | Text in, image out |
+| 4 | `reinforcement-learning` | A trained policy |
+| 5 | `image-text-to-text` | Image and text in, text out |
+| 6 | `automatic-speech-recognition` | Speech in, text out |
+| 7 | `token-classification` | Label words inside text |
+| 8 | `image-classification` | Label an image |
+| 9 | `feature-extraction` | Turn text into vectors |
+| 10 | `sentence-similarity` | Compare two sentences |
+
+The page label does not show a final page count, because the Hub catalog keeps going.
+
+The security list does not use these categories. The training-FLOP list still keeps repositories labeled `text-generation`.
 
 ### 2. Training FLOPs
 

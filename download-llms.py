@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Choose which text models to archive, and refresh ones that changed.
+"""Calypse: choose which models to archive, and refresh ones that changed.
 
-Hugging Face publishes every public text-generation model. That catalog is
-larger than this disk, so this script lists it and downloads only the rows
-you select. It opens on the most-downloaded models. Press o for a sort menu:
-downloads, published training FLOPs, or the security models published by
-their labs. Models with no published FLOP figure stay on the downloads list.
+Hugging Face publishes models under task categories. That catalog is larger
+than this disk, so this script lists it and downloads only the rows you
+select. It opens on the most-downloaded text-generation models. Press f to
+turn categories on or off. Press o for a sort menu: downloads, published
+training FLOPs, or the security models published by their labs. Models with
+no published FLOP figure stay on the downloads list.
 
 On startup it compares each saved model with the commit now on the Hub.
 A different commit means the author changed the repo. Downloading that row
@@ -317,9 +318,26 @@ def is_security_checkpoint(repo_id: str, prefixes: tuple[str, ...]) -> bool:
     return not any(marker in lowered for marker in DERIVED_MARKERS)
 
 
-def catalog_url(search: str) -> str:
+# The ten Hub labels with the most models on 2026-12-12, highest first.
+# f toggles these. A model carries one label, so Qwen/Qwen4-35B-A3B is
+# image-text-to-text and stays hidden until that category is on.
+TASKS = (
+    ("text-generation", "Text in, text out"),
+    ("text-classification", "Label a piece of text"),
+    ("text-to-image", "Text in, image out"),
+    ("reinforcement-learning", "A trained policy"),
+    ("image-text-to-text", "Image and text in, text out"),
+    ("automatic-speech-recognition", "Speech in, text out"),
+    ("token-classification", "Label words inside text"),
+    ("image-classification", "Label an image"),
+    ("feature-extraction", "Turn text into vectors"),
+    ("sentence-similarity", "Compare two sentences"),
+)
+
+
+def catalog_url(search: str, tag: str) -> str:
     url = (
-        f"{ENDPOINT}/api/models?pipeline_tag=text-generation"
+        f"{ENDPOINT}/api/models?pipeline_tag={urllib.request.quote(tag)}"
         f"&sort=downloads&direction=-1&limit={PAGE_SIZE}"
     )
     if search:
@@ -327,9 +345,9 @@ def catalog_url(search: str) -> str:
     return url
 
 
-def newest_url() -> str:
+def newest_url(tag: str) -> str:
     return (
-        f"{ENDPOINT}/api/models?pipeline_tag=text-generation"
+        f"{ENDPOINT}/api/models?pipeline_tag={urllib.request.quote(tag)}"
         f"&sort=createdAt&direction=-1&limit={PAGE_SIZE}"
     )
 
@@ -568,7 +586,7 @@ class Archive:
         self.size_cache = self._load(self.cache_path, {})
         self.selected: set[str] = set()
         self.pages: list[list[dict]] = []
-        self.next_urls: list[str | None] = []
+        self.streams: dict[str, dict] = {}
         self.page_index = 0
         self.search = ""
         self.mode = "popular"
@@ -578,6 +596,16 @@ class Archive:
         self.flop_catalog: list[dict] = []
         self.security_catalog: list[dict] | None = None
         self.config = load_config()
+        self.pipeline_tags = self._saved_tags()
+
+    def _saved_tags(self) -> set[str]:
+        """Categories remembered from the last f menu. text-generation if none."""
+        known = {tag for tag, _meaning in TASKS}
+        saved = self.config.get("pipeline_tags")
+        if not isinstance(saved, list):
+            return {"text-generation"}
+        chosen = {tag for tag in saved if isinstance(tag, str) and tag in known}
+        return chosen or {"text-generation"}
 
     def _load(self, path: Path, fallback):
         if not path.exists():
@@ -647,31 +675,35 @@ class Archive:
         if not checked:
             self.config["catalog_checked_at"] = datetime.now(timezone.utc).isoformat()
             save_config(self.config)
-            print("Watching for text models added after this launch.")
+            print("Watching for models in the selected categories added after this launch.")
             print("Press w in the menu the next time you want to see them.")
             self.fresh = []
             return []
         cutoff = datetime.fromisoformat(checked)
         found = []
-        url = newest_url()
-        for _ in range(NEW_PAGE_LIMIT):
-            rows, nxt = http_json(url)
-            stop = False
-            for row in rows:
-                created = row.get("createdAt")
-                if not created:
-                    continue
-                when = datetime.fromisoformat(created.replace("Z", "+00:00"))
-                if when.tzinfo is None:
-                    when = when.replace(tzinfo=timezone.utc)
-                if when <= cutoff:
-                    stop = True
+        seen: set[str] = set()
+        for tag in sorted(self.pipeline_tags):
+            url = newest_url(tag)
+            for _ in range(NEW_PAGE_LIMIT):
+                rows, nxt = http_json(url)
+                stop = False
+                for row in rows:
+                    created = row.get("createdAt")
+                    if not created:
+                        continue
+                    when = datetime.fromisoformat(created.replace("Z", "+00:00"))
+                    if when.tzinfo is None:
+                        when = when.replace(tzinfo=timezone.utc)
+                    if when <= cutoff:
+                        stop = True
+                        break
+                    if row["id"] not in self.manifest and row["id"] not in seen:
+                        seen.add(row["id"])
+                        found.append(row)
+                if stop or not nxt:
                     break
-                if row["id"] not in self.manifest:
-                    found.append(row)
-            if stop or not nxt:
-                break
-            url = nxt
+                url = nxt
+        found.sort(key=lambda row: row.get("createdAt") or "", reverse=True)
         self.fresh = found
         return found
 
@@ -898,19 +930,116 @@ class Archive:
         self.order = "downloads"
         self.page_index = 0
         self.search = ""
-        self.pages = []
-        self.next_urls = []
+        self.reset_streams()
         self.ensure_page()
 
+    def reset_streams(self) -> None:
+        """Start the downloads list over for the categories that are on."""
+        self.pages = []
+        self.streams = {
+            tag: {"url": catalog_url(self.search, tag), "queue": []}
+            for tag in sorted(self.pipeline_tags)
+        }
+
+    def _next_download_row(self) -> dict | None:
+        """The next model across the enabled categories, most downloaded first."""
+        for state in self.streams.values():
+            if state["queue"] or not state["url"]:
+                continue
+            rows, nxt = http_json(state["url"])
+            state["queue"].extend(rows)
+            state["url"] = nxt
+        best_tag = None
+        best_count = -1
+        for tag, state in self.streams.items():
+            if not state["queue"]:
+                continue
+            count = int(state["queue"][0].get("downloads") or 0)
+            if count > best_count:
+                best_tag = tag
+                best_count = count
+        if best_tag is None:
+            return None
+        return self.streams[best_tag]["queue"].pop(0)
+
     def ensure_page(self) -> None:
+        if not self.streams:
+            self.reset_streams()
         while len(self.pages) <= self.page_index:
-            url = catalog_url(self.search) if not self.pages else self.next_urls[-1]
-            if not url:
+            page = []
+            for _ in range(PAGE_SIZE):
+                row = self._next_download_row()
+                if row is None:
+                    break
+                page.append(row)
+            if not page:
                 return
-            rows, nxt = http_json(url)
-            self.pages.append(rows)
-            self.next_urls.append(nxt)
+            self.pages.append(page)
+            if len(page) < PAGE_SIZE:
+                return
         self.fill_sizes(self.pages[self.page_index])
+
+    def _print_categories(self, enabled: set[str]) -> None:
+        sys.stdout.write("\033[2J\033[H")
+        print("Which categories should the downloads list include?")
+        print("The 10 labels with the most models. Each model has one label.")
+        print("Qwen/Qwen4-35B-A3B is image-text-to-text. The security list is unchanged.")
+        print()
+        for number, (tag, meaning) in enumerate(TASKS, 1):
+            mark = "x" if tag in enabled else " "
+            print(f" [{mark}] {number:2}  {tag:<28} {meaning}")
+        print()
+        print("1,3,5-7 toggle    a all    c none")
+        print("Press Enter to use the marked categories.")
+
+    def choose_categories(self) -> None:
+        """Turn Hub task categories on or off. The downloads list and w use them."""
+        enabled = set(self.pipeline_tags)
+        self._print_categories(enabled)
+        while True:
+            choice = input("Categories> ").strip()
+            if choice == "":
+                if not enabled:
+                    print("Turn on at least one category.")
+                    continue
+                changed = enabled != self.pipeline_tags
+                self.pipeline_tags = enabled
+                self.config["pipeline_tags"] = sorted(enabled)
+                save_config(self.config)
+                if changed and self.mode == "popular" and self.order == "downloads":
+                    self.page_index = 0
+                    self.reset_streams()
+                    self.ensure_page()
+                return
+            if choice == "a":
+                enabled = {tag for tag, _meaning in TASKS}
+            elif choice == "c":
+                enabled = set()
+            else:
+                try:
+                    picks = set()
+                    for part in choice.split(","):
+                        part = part.strip()
+                        if not part:
+                            continue
+                        if "-" in part:
+                            start_s, end_s = part.split("-", 1)
+                            picks.update(range(int(start_s), int(end_s) + 1))
+                        else:
+                            picks.add(int(part))
+                except ValueError:
+                    print("Use numbers like 1,8 or press Enter.")
+                    continue
+                for pick in picks:
+                    if pick < 1 or pick > len(TASKS):
+                        print(f"No category {pick}")
+                        continue
+                    tag = TASKS[pick - 1][0]
+                    if tag in enabled:
+                        enabled.remove(tag)
+                    else:
+                        enabled.add(tag)
+            self._print_categories(enabled)
 
     def fill_sizes(self, rows: list[dict]) -> None:
         missing = [row["id"] for row in rows if row["id"] not in self.size_cache]
@@ -974,7 +1103,7 @@ class Archive:
         sys.stdout.write("\033[2J\033[H")
         query = f' matching "{self.search}"' if self.search else ""
         if self.mode == "new":
-            title = "New text models since the last review. b marks the rest as seen"
+            title = "New models since the last review. b marks the rest as seen"
             shown = self.fresh_rows()
             page_count = max(1, (len(shown) + PAGE_SIZE - 1) // PAGE_SIZE)
             page_label = f"page {self.page_index + 1}/{page_count}"
@@ -989,9 +1118,14 @@ class Archive:
             page_count = max(1, (len(shown) + PAGE_SIZE - 1) // PAGE_SIZE)
             page_label = f"page {self.page_index + 1}/{page_count}"
         else:
-            title = "Most-downloaded public text models"
+            names = [tag for tag, _meaning in TASKS if tag in self.pipeline_tags]
+            if len(names) <= 3:
+                listed = ", ".join(names)
+            else:
+                listed = ", ".join(names[:2]) + f", and {len(names) - 2} more"
+            title = f"Most-downloaded models in {listed}"
             page_label = f"page {self.page_index + 1}"
-        print(f"LLM archive   {self.dest}")
+        print(f"Calypse   {self.dest}")
         print(f"Free space {gib(free)}   {page_label}{query}")
         print(f"{title}. Select rows, then d to download.")
         if self.order == "security" and self.mode != "new":
@@ -1025,7 +1159,7 @@ class Archive:
         print()
         print("1,3,5-7 toggle    a page    c clear    n/p page    /text search")
         print("d download        u update saved models    w new models    o sort menu")
-        print("v save location   b main list              q quit")
+        print("f categories      v save location   b main list    q quit")
 
     def toggle(self, spec: str) -> None:
         rows = self.visible_rows()
@@ -1149,9 +1283,16 @@ class Archive:
                         self.fill_sizes(self.visible_rows())
                     else:
                         input("No further page. Press Enter.")
-                elif self.page_index < len(self.next_urls) and self.next_urls[self.page_index]:
+                elif self.pages and (
+                    self.page_index + 1 < len(self.pages)
+                    or len(self.pages[-1]) == PAGE_SIZE
+                ):
                     self.page_index += 1
+                    before = len(self.pages)
                     self.ensure_page()
+                    if self.page_index >= len(self.pages):
+                        self.page_index = max(0, before - 1)
+                        input("No further page. Press Enter.")
                 else:
                     input("No further page. Press Enter.")
                 continue
@@ -1170,7 +1311,7 @@ class Archive:
                 input("Press Enter to return to the menu.")
                 continue
             if command == "w":
-                print("Looking for text models added since the last review...")
+                print("Looking for models added since the last review...")
                 found = self.find_fresh()
                 self.mode = "new"
                 self.page_index = 0
@@ -1178,7 +1319,7 @@ class Archive:
                 if found:
                     self.fill_sizes(self.visible_rows())
                 else:
-                    input("No new text models since the last review. Press Enter.")
+                    input("No new models in the selected categories. Press Enter.")
                     self.mode = "popular"
                 continue
             if command == "b":
@@ -1190,6 +1331,9 @@ class Archive:
             if command == "o":
                 self.choose_sort()
                 continue
+            if command == "f":
+                self.choose_categories()
+                continue
             if command == "c":
                 self.selected.clear()
                 continue
@@ -1197,8 +1341,7 @@ class Archive:
                 self.search = command[1:].strip()
                 self.page_index = 0
                 if self.mode == "popular" and self.order == "downloads":
-                    self.pages = []
-                    self.next_urls = []
+                    self.reset_streams()
                     self.ensure_page()
                 else:
                     self.fill_sizes(self.visible_rows())
@@ -1245,14 +1388,14 @@ def main() -> int:
     archive.check_updates()
     fresh = archive.find_fresh()
     if fresh:
-        print(f"{len(fresh)} new text model(s) since the last review. Press w to choose any.")
+        print(f"{len(fresh)} new model(s) in the selected categories since the last review. Press w to choose any.")
         for row in fresh[:15]:
             print(f"  {row['id']}")
         if len(fresh) > 15:
             print(f"  ... and {len(fresh) - 15} more")
     if args.check_only:
         return 0
-    print("In the menu, o opens the sort menu: downloads, training FLOPs, security models.")
+    print("In the menu, f chooses categories and o opens the sort menu.")
     input("Press Enter for the menu.")
     archive.loop()
     return 0

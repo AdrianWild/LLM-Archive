@@ -5,8 +5,9 @@ Hugging Face publishes models under task categories. That catalog is larger
 than this disk, so this script lists it and downloads only the rows you
 select. It opens on the most-downloaded text-generation models. Press f to
 turn categories on or off. Press o for a sort menu: downloads, published
-training FLOPs, or the security models published by their labs. Models with
-no published FLOP figure stay on the downloads list.
+training FLOPs, the security models published by their labs, or the finance
+checkpoints with a published card. Models with no published FLOP figure stay
+on the downloads list.
 
 On startup it compares each saved model with the commit now on the Hub.
 A different commit means the author changed the repo. Downloading that row
@@ -318,6 +319,16 @@ def is_security_checkpoint(repo_id: str, prefixes: tuple[str, ...]) -> bool:
     return not any(marker in lowered for marker in DERIVED_MARKERS)
 
 
+# Original finance checkpoints, in evidence order. Not a Hub task label.
+# FP8 copies, LoRA adapters, and models with no public weights stay off.
+FINANCE_MODELS = (
+    ("SUFE-AIFLM-Lab/Fin-R1", "exam result"),
+    ("Salesforce/Llama-Fin-8b", "published eval"),
+    ("OVHaiLLM/Qwen-Open-Finance-R-8B", "card claim"),
+    ("OVHaiLLM/Llama-Open-Finance-8B", "card claim"),
+)
+
+
 # The ten Hub labels with the most models on 2026-12-12, highest first.
 # f toggles these. A model carries one label, so Qwen/Qwen4-35B-A3B is
 # image-text-to-text and stays hidden until that category is on.
@@ -595,6 +606,7 @@ class Archive:
         self.flops: dict[str, float] | None = None
         self.flop_catalog: list[dict] = []
         self.security_catalog: list[dict] | None = None
+        self.finance_catalog: list[dict] | None = None
         self.config = load_config()
         self.pipeline_tags = self._saved_tags()
 
@@ -825,10 +837,14 @@ class Archive:
         return "drop"
 
     def flop_rows(self) -> list[dict]:
+        """Models that have a published figure. Others stay on the downloads list."""
+        rows = self.flop_catalog
+        if self.flops is not None:
+            rows = [row for row in rows if self.flops.get(row["id"]) is not None]
         if not self.search:
-            return self.flop_catalog
+            return rows
         needle = self.search.lower()
-        return [row for row in self.flop_catalog if needle in row["id"].lower()]
+        return [row for row in rows if needle in row["id"].lower()]
 
     def prepare_security(self) -> bool:
         """List the original security checkpoints in evidence order."""
@@ -862,6 +878,39 @@ class Archive:
         needle = self.search.lower()
         return [row for row in rows if needle in row["id"].lower()]
 
+    def prepare_finance(self) -> bool:
+        """List the original finance checkpoints in evidence order."""
+        if self.finance_catalog is not None:
+            return bool(self.finance_catalog)
+        print("Looking up published finance models...")
+        found: list[dict] = []
+        failures: list[str] = []
+        for repo_id, basis in FINANCE_MODELS:
+            try:
+                self.api.model_info(repo_id)
+            except GatedRepoError:
+                pass
+            except RepositoryNotFoundError:
+                failures.append(repo_id)
+                continue
+            except (HfHubHTTPError, OSError) as error:
+                failures.append(f"{repo_id}: {error}")
+                continue
+            found.append({"id": repo_id, "basis": basis})
+        if not found:
+            detail = f" {failures[0]}" if failures else ""
+            input(f"No published finance checkpoints were found.{detail} Press Enter.")
+            return False
+        self.finance_catalog = found
+        return True
+
+    def finance_rows(self) -> list[dict]:
+        rows = self.finance_catalog or []
+        if not self.search:
+            return rows
+        needle = self.search.lower()
+        return [row for row in rows if needle in row["id"].lower()]
+
     def local_catalog(self) -> list[dict] | None:
         if self.mode == "new":
             return self.fresh_rows()
@@ -869,14 +918,17 @@ class Archive:
             return self.flop_rows()
         if self.order == "security":
             return self.security_rows()
+        if self.order == "finance":
+            return self.finance_rows()
         return None
 
     def choose_sort(self) -> None:
-        """Show the three lists and switch to the one the user picks."""
+        """Show the lists and switch to the one the user picks."""
         names = {
             "downloads": "downloads",
             "flops": "training FLOPs",
             "security": "security models",
+            "finance": "finance models",
         }
         current = "the new-model list" if self.mode == "new" else names[self.order]
         sys.stdout.write("\033[2J\033[H")
@@ -890,6 +942,10 @@ class Archive:
         print("     Original checkpoints ordered by the published evidence for")
         print("     reverse engineering and fuzzing. Download count is not the order.")
         print("     A quant, a GGUF, or an abliterated repo is left off.")
+        print("  4. Finance models")
+        print("     Original checkpoints ordered by the published evidence for")
+        print("     financial text. Download count is not the order. An FP8 copy")
+        print("     or a LoRA adapter is left off.")
         print(f"Current: {current}")
         print("Press Enter to keep this list.")
         while True:
@@ -923,7 +979,18 @@ class Archive:
                 self.search = ""
                 self.fill_sizes(self.visible_rows())
                 return
-            print("Enter 1, 2, 3, or press Enter.")
+            if choice == "4":
+                if not self.prepare_finance():
+                    return
+                if self.mode == "popular" and self.order == "finance":
+                    return
+                self.mode = "popular"
+                self.order = "finance"
+                self.page_index = 0
+                self.search = ""
+                self.fill_sizes(self.visible_rows())
+                return
+            print("Enter 1, 2, 3, 4, or press Enter.")
 
     def show_downloads(self) -> None:
         self.mode = "popular"
@@ -1050,12 +1117,25 @@ class Archive:
         def plan(repo_id: str) -> tuple[str, dict]:
             try:
                 info = self.api.model_info(repo_id, files_metadata=True)
-            except (GatedRepoError, HfHubHTTPError) as error:
+            except GatedRepoError as error:
                 return repo_id, {
                     "revision": None,
                     "bytes": None,
                     "files": [],
-                    "gated": isinstance(error, GatedRepoError),
+                    "gated": True,
+                    "error": str(error),
+                }
+            except HfHubHTTPError as error:
+                # A busy Hub answer is not a fact about the model. Leave it
+                # uncached so the next page can try again.
+                status = getattr(getattr(error, "response", None), "status_code", None)
+                if status in (429, 500, 502, 503, 504) or status is None:
+                    return repo_id, None
+                return repo_id, {
+                    "revision": None,
+                    "bytes": None,
+                    "files": [],
+                    "gated": False,
                     "error": str(error),
                 }
             files = choose_files(info.siblings or [])
@@ -1068,6 +1148,8 @@ class Archive:
 
         with ThreadPoolExecutor(max_workers=self.workers) as pool:
             for repo_id, planned in pool.map(plan, missing):
+                if planned is None:
+                    continue
                 self.size_cache[repo_id] = planned
         self.save_cache()
 
@@ -1117,6 +1199,11 @@ class Archive:
             shown = self.security_rows()
             page_count = max(1, (len(shown) + PAGE_SIZE - 1) // PAGE_SIZE)
             page_label = f"page {self.page_index + 1}/{page_count}"
+        elif self.order == "finance":
+            title = "Finance models, by evidence for financial text"
+            shown = self.finance_rows()
+            page_count = max(1, (len(shown) + PAGE_SIZE - 1) // PAGE_SIZE)
+            page_label = f"page {self.page_index + 1}/{page_count}"
         else:
             names = [tag for tag, _meaning in TASKS if tag in self.pipeline_tags]
             if len(names) <= 3:
@@ -1132,14 +1219,14 @@ class Archive:
             print("Fuzz and code results, then coder tunes, then a card that names the work,")
             print("then exam models, then source-file models. Download count is not the order.")
             print("Quants, GGUF, and abliterated repos are left off.")
+        elif self.order == "finance" and self.mode != "new":
+            print("Filings, news, and finance exams. Not a price or trading model.")
+            print("Download count is not the order. FP8 copies and adapters stay off.")
         elif self.order == "flops" and self.mode != "new":
             print("Epoch AI figures. Models with no published figure stay on the downloads list.")
-        elif self.flops is not None:
-            print("Training FLOPs show when Epoch AI has a figure for that repo.")
         print()
         if not rows:
             print("  No models on this page.")
-        show_flops = self.flops is not None
         for offset, row in enumerate(rows, 1):
             repo_id = row["id"]
             mark = "x" if repo_id in self.selected else " "
@@ -1149,12 +1236,10 @@ class Archive:
                 state = "new"
             label = f"{state:<12}" if state != " " else " " * 12
             extra = ""
-            if self.order == "security" and self.mode != "new":
+            if self.order in ("security", "finance") and self.mode != "new":
                 extra = f"  {row.get('basis', ''):<14}"
-            elif show_flops:
-                value = self.flops.get(repo_id)
-                shown_flop = f"{value:.2e}" if value is not None else "unknown"
-                extra = f"  {shown_flop:>9}"
+            elif self.order == "flops" and self.mode != "new" and self.flops is not None:
+                extra = f"  {self.flops[repo_id]:.2e}"
             print(f" [{mark}] {offset:2}  {label}  {gib(planned.get('bytes')):>12}{extra}  {repo_id}")
         print()
         print("1,3,5-7 toggle    a page    c clear    n/p page    /text search")
